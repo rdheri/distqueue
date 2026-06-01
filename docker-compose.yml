@@ -1,0 +1,172 @@
+# DistQueue full local cluster.
+#
+#   docker compose up --build            # 1 worker
+#   docker compose up --build --scale worker=4
+#
+# Topology:
+#   postgres            durable source of truth for all jobs (port 5432)
+#   coord1/2/3          Raft cluster; each serves the full HTTP API
+#                       (host ports 8080/8081/8082 -> container 8080)
+#   worker              thin executors, scalable with --scale worker=N
+#   prometheus          scrapes coordinators + workers (port 9090)
+#   grafana             provisioned dashboard (port 3000, anonymous admin)
+#
+# Only coord1 sets RAFT_BOOTSTRAP=true: it bootstraps the 3-node cluster once,
+# then membership lives in the replicated Raft log on the named volumes.
+
+name: distqueue
+
+x-coordinator-env: &coordinator-env
+  POSTGRES_DSN: postgres://distqueue:distqueue@postgres:5432/distqueue?sslmode=disable
+  HTTP_ADDR: ":8080"
+  RAFT_PEERS: "coord1=coord1:9080,coord2=coord2:9080,coord3=coord3:9080"
+  RAFT_DIR: /data/raft
+  SWEEP_INTERVAL: "2s"
+  STATS_INTERVAL: "1s"
+  BACKPRESSURE_MAX_DEPTH: "10000"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: distqueue
+      POSTGRES_PASSWORD: distqueue
+      POSTGRES_DB: distqueue
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Gate everything else on Postgres actually accepting connections, not
+      # just the container being "started" — otherwise coordinators race the DB.
+      test: ["CMD-SHELL", "pg_isready -U distqueue -d distqueue"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  coord1:
+    build: .
+    image: distqueue:latest
+    environment:
+      <<: *coordinator-env
+      NODE_ID: coord1
+      RAFT_ADDR: "coord1:9080"
+      RAFT_BOOTSTRAP: "true"
+    ports:
+      - "8080:8080"
+    volumes:
+      - raft1:/data/raft
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/readyz || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  coord2:
+    image: distqueue:latest
+    environment:
+      <<: *coordinator-env
+      NODE_ID: coord2
+      RAFT_ADDR: "coord2:9080"
+      RAFT_BOOTSTRAP: "false"
+    ports:
+      - "8081:8080"
+    volumes:
+      - raft2:/data/raft
+    depends_on:
+      postgres:
+        condition: service_healthy
+      coord1:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/readyz || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  coord3:
+    image: distqueue:latest
+    environment:
+      <<: *coordinator-env
+      NODE_ID: coord3
+      RAFT_ADDR: "coord3:9080"
+      RAFT_BOOTSTRAP: "false"
+    ports:
+      - "8082:8080"
+    volumes:
+      - raft3:/data/raft
+    depends_on:
+      postgres:
+        condition: service_healthy
+      coord1:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/readyz || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    image: distqueue:latest
+    command: ["/usr/local/bin/worker"]
+    environment:
+      POSTGRES_DSN: postgres://distqueue:distqueue@postgres:5432/distqueue?sslmode=disable
+      # All three coordinators; the worker client fails over across them, so a
+      # dead coordinator (even the leader) never stops a worker.
+      COORDINATORS: "http://coord1:8080,http://coord2:8080,http://coord3:8080"
+      QUEUE: default
+      CONCURRENCY: "4"
+      VISIBILITY_TIMEOUT: "30s"
+      POLL_INTERVAL: "500ms"
+      METRICS_ADDR: ":9100"
+      JOB_SLEEP: "200ms"
+      # WORKER_ID intentionally unset -> defaults to the container hostname,
+      # which is unique per replica when scaling with --scale worker=N.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      coord1:
+        condition: service_healthy
+      coord2:
+        condition: service_healthy
+      coord3:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - coord1
+      - coord2
+      - coord3
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    ports:
+      - "3000:3000"
+    environment:
+      # Anonymous admin so the dashboard opens with zero login friction for a
+      # local demo. Do NOT do this in production.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_SECURITY_ADMIN_PASSWORD: "admin"
+      GF_USERS_DEFAULT_THEME: "dark"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+volumes:
+  pgdata:
+  raft1:
+  raft2:
+  raft3:
+  grafana-data:

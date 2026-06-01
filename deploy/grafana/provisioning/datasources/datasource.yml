@@ -1,0 +1,12 @@
+# Provisions the Prometheus datasource so the dashboard works on first boot
+# with no manual setup. The URL uses the compose service name.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: distqueue-prom
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true

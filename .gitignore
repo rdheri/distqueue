@@ -1,0 +1,31 @@
+# Compiled binaries produced by `make build` / `go build`.
+/bin/
+coordinator
+worker
+bench
+
+# Test & coverage artifacts.
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Local Raft data, Postgres volumes, and any other runtime state we mount
+# into containers or write when running coordinators locally.
+/data/
+*.bolt
+*.db
+
+# Local environment overrides. Never commit real DSNs/secrets.
+.env
+.env.*
+!.env.example
+
+# asciinema recordings produced by scripts/demo.sh.
+*.cast
+
+# Editor / OS noise.
+.DS_Store
+.idea/
+.vscode/
+*.swp
